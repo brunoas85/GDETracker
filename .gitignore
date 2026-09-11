@@ -1,0 +1,15 @@
+# Dependencias
+node_modules/
+
+# Credenciales y datos locales (nunca subir)
+.env
+.env.local
+backend/*.db
+backend/debug/
+
+# Build
+frontend/build/
+
+# Sistema operativo / editor
+.DS_Store
+Thumbs.db
