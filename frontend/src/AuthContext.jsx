@@ -6,6 +6,11 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
+  // Se prende con el evento PASSWORD_RECOVERY, que Supabase dispara tanto
+  // para "olvidé mi contraseña" como para el link de invitación (ambos
+  // dejan una sesión temporal y esperan que la persona fije una contraseña
+  // antes de poder usar la app normalmente).
+  const [necesitaPassword, setNecesitaPassword] = useState(false);
   // Nombre para mostrar (observaciones, menú de cuenta). Se resuelve desde
   // perfiles.nombre; si todavía no cargó (o es null), el fallback es el
   // email de la sesión.
@@ -20,10 +25,11 @@ export function AuthProvider({ children }) {
       setLoading(false);
     });
 
-    const { data: suscripcion } = supabase.auth.onAuthStateChange((_evento, nuevaSesion) => {
+    const { data: suscripcion } = supabase.auth.onAuthStateChange((evento, nuevaSesion) => {
       if (cancelado) return;
       setSession(nuevaSesion);
       setLoading(false);
+      if (evento === "PASSWORD_RECOVERY") setNecesitaPassword(true);
     });
 
     return () => {
@@ -61,10 +67,20 @@ export function AuthProvider({ children }) {
 
   const signOut = () => supabase.auth.signOut();
 
+  // Fija la contraseña de la sesión temporal (invitación o recuperación) y
+  // deja a la persona lista para usar la app con esa contraseña de ahí en más.
+  async function establecerPassword(password) {
+    const { error } = await supabase.auth.updateUser({ password });
+    if (error) throw new Error(error.message);
+    setNecesitaPassword(false);
+  }
+
   const value = {
     session,
     user: session?.user ?? null,
     loading,
+    necesitaPassword,
+    establecerPassword,
     nombreUsuario,
     signOut,
   };

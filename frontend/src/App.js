@@ -6,10 +6,11 @@ import ExpedientesPage from "./pages/ExpedientesPage";
 import RevisionesPage from "./pages/RevisionesPage";
 import ConfigGDE from "./pages/ConfigGDE";
 import Login from "./pages/Login";
+import SetPassword from "./pages/SetPassword";
 import Navbar from "./components/Navbar";
 
 function AppShell() {
-  const { session, loading } = useAuth();
+  const { session, loading, necesitaPassword } = useAuth();
 
   if (loading) {
     return (
@@ -21,6 +22,10 @@ function AppShell() {
 
   if (!session) {
     return <Login />;
+  }
+
+  if (necesitaPassword) {
+    return <SetPassword />;
   }
 
   return (
