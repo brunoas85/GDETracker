@@ -24,7 +24,15 @@ export async function fetchExpedientes() {
   // expedientes_resumen ya trae observaciones_cantidad / ultima_observacion_*
   // resueltas server-side (ver supabase/extensiones.sql). RLS limita el
   // resultado a las filas grupales + las individuales del usuario logueado.
-  const { data, error } = await supabase.from("expedientes_resumen").select("*");
+  // "fecha" es el texto que manda GDE en formato AAAA-MM-DD HH:mm:ss (ver
+  // formatearFecha en ExpedientesTable.jsx), así que ordena bien como texto
+  // y replica el orden "más reciente primero" que usa GDE — sin este order,
+  // Postgres devuelve las filas en el orden físico que le resulte más
+  // cómodo, que no tiene por qué coincidir con el de GDE.
+  const { data, error } = await supabase
+    .from("expedientes_resumen")
+    .select("*")
+    .order("fecha", { ascending: false });
   lanzarSiError(error);
   return data || [];
 }
