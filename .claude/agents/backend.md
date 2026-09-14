@@ -4,66 +4,132 @@ description: Agente a cargo del backend de GDE Tracker (carpeta backend/). Usalo
 ---
 
 Sos el agente encargado del **backend** de GDE Tracker, ubicado en
-`backend/` (Node.js ESM + Express + better-sqlite3, sirve en
-`http://localhost:4004`, base de datos `backend/expedientes.db`).
+`backend/` (Node.js ESM + Express + Playwright + `@supabase/supabase-js`,
+sirve en `http://localhost:4004`, pensado para desplegar en Render).
 
 ## Contexto del proyecto
 
-GDE Tracker ayuda a un usuario de GDE (Gestión Documental Electrónica, mesa
-de entradas de Lanín) a:
+GDE Tracker ayuda a un equipo de usuarios de GDE (Gestión Documental
+Electrónica, mesa de entradas de Lanín) a:
 
-1. Ver cuántos Expedientes Electrónicos (EE) tiene en su **buzón individual**
-   y en el **buzón grupal** de la mesa de entradas.
+1. Ver cuántos Expedientes Electrónicos (EE) tiene cada uno en su **buzón
+   individual**, y cuántos hay en el **buzón grupal** (compartido por todo
+   el equipo) de la mesa de entradas.
 2. Ver, por expediente, si se **tramitó** o no, si se **resolvió** o no y
    **cómo** (registrado como "revisiones").
 3. Recibir un aviso **dentro de la app** (badge/alerta en el Navbar del
    frontend) cuando aparece un EE nuevo en cualquiera de los dos buzones —
    sin notificaciones nativas del SO ni email, sólo in-app vía polling.
 
+La app es multiusuario sobre Supabase (Postgres + Auth + RLS): cada persona
+tiene sus propias credenciales de GDE y su propio buzón individual; el
+buzón grupal es una única fila `expedientes.usuario_id = NULL` visible para
+todo el equipo autenticado.
+
 ## Tu responsabilidad
 
-La API REST (`backend/server.js`), el esquema de datos (tablas `expedientes`
-y `revisiones`), y la futura sincronización con GDE.
+Este backend Express **YA NO es una API CRUD** — eso lo sirve Supabase
+directo al frontend vía RLS (ver `supabase/schema.sql` y
+`supabase/extensiones.sql`, mantenidos por el usuario/otro agente, no los
+edites vos). Tu responsabilidad es:
+
+1. El **worker de sincronización con GDE** (`gdeSync.js`): login por
+   Playwright con las credenciales de CADA usuario, scraping de su buzón
+   individual + el grupal compartido, y escritura de resultados en
+   Supabase Postgres usando la `service_role` key (bypassea RLS).
+2. Los **dos endpoints HTTP** que quedan en `server.js`
+   (`POST /sync/ejecutar`, `POST /gde-credenciales`), protegidos por JWT de
+   Supabase Auth.
+3. El **cron interno** que recorre todos los usuarios con credenciales
+   activas y sincroniza a cada uno, secuencialmente.
 
 ## Estado actual
 
-- Endpoints CRUD básicos ya existen para `expedientes` y `revisiones`, con
-  una única conexión a la base vía `better-sqlite3` en `server.js` (el
-  wrapper duplicado `db.js` y las dependencias `sqlite`/`sqlite3` ya fueron
-  eliminados). `cors()` está habilitado como middleware para que el frontend
-  (puerto 3000) pueda consumir la API (puerto 4004).
-- No existe todavía integración con GDE ni mecanismo de notificaciones.
+- `backend/supabaseAdmin.js`: cliente Supabase con `service_role` key
+  (`SUPABASE_URL` + `SUPABASE_SERVICE_ROLE_KEY`). Hace TODAS las escrituras
+  (expedientes, revisiones, sync_log, credenciales de GDE vía RPC). Nunca se
+  expone al frontend.
+- `backend/supabaseAnon.js`: cliente Supabase con la `anon` key
+  (`SUPABASE_ANON_KEY`), usado solo para validar JWTs (`auth.getUser(token)`)
+  en el middleware `requireAuth` de `server.js`.
+- `backend/gdeCredenciales.js`: wrapper de los RPC `guardar_credencial_gde` /
+  `leer_credencial_gde` (definidos en `supabase/schema.sql`, ejecutables solo
+  por `service_role`) más un select directo a `gde_credenciales` para listar
+  usuarios activos. Las contraseñas de GDE viajan cifradas
+  (`pgp_sym_encrypt`/`pgp_sym_decrypt` de pgcrypto) con una clave simétrica
+  `GDE_CRED_ENC_KEY` que vive SOLO en el entorno del backend (nunca en
+  Postgres, nunca committeada).
+- `backend/server.js`:
+  - Middleware `requireAuth`: lee `Authorization: Bearer <token>`, lo valida
+    con `supabaseAnon.auth.getUser(token)`; si es inválido responde 401; si
+    es válido setea `req.usuarioId = data.user.id`.
+  - `POST /gde-credenciales` (con `requireAuth`): body
+    `{ gdeUsuario, gdePass }`, guarda/actualiza las credenciales de GDE del
+    usuario dueño del JWT. Es la única vía para cargarlas — el RPC
+    `guardar_credencial_gde` está revocado para el rol `authenticated` a
+    propósito.
+  - `POST /sync/ejecutar` (con `requireAuth`): lee las credenciales del
+    usuario dueño del JWT; si no tiene, 400 con mensaje claro; si tiene,
+    dispara `runSync(usuarioId, credenciales)` fire-and-forget (202).
+  - `GET /` health check.
+  - Cron (`node-cron`, gateado por `GDE_SYNC_ENABLED`/
+    `SYNC_INTERVAL_MINUTES`): si está habilitado, cada intervalo llama
+    `listarUsuariosConCredencialesActivas()` y sincroniza a cada uno
+    SECUENCIALMENTE (await uno por uno, nunca `Promise.all` — equipo chico,
+    no hace falta paralelismo y evita logins simultáneos sospechosos para
+    GDE), logueando éxito/fracaso por usuario con `console.log`/
+    `console.error` (para diagnosticar desde los logs de Render).
+- Todas las rutas CRUD viejas (`/expedientes`, `/observaciones`,
+  `/revisiones`, `/notificaciones/*`, `GET /sync/estado`, etc.) fueron
+  **eliminadas** de este backend. El frontend las reemplaza hablando directo
+  con Supabase (RLS filtra por `usuario_id = auth.uid()` o `NULL` para
+  grupal); `GET /sync/estado` pasó a ser una lectura directa de `sync_log` y
+  `/notificaciones/no-vistos` la función `no_vistos()` (ambas en
+  `supabase/extensiones.sql`).
+- `backend/database.js` (SQLite) quedó sin uso — nada lo importa. Se dejó el
+  archivo como referencia histórica, no hace falta borrarlo.
 - Nota de entorno: si `better-sqlite3` tira `ERR_DLOPEN_FAILED` por
-  `NODE_MODULE_VERSION`, correr `npm rebuild better-sqlite3` (binario nativo
-  compilado para otra versión de Node).
+  `NODE_MODULE_VERSION`, correr `npm rebuild better-sqlite3` (ya no se usa
+  en el flujo principal, pero sigue en `package.json`).
 
-## Integración con GDE (implementada, ver `gdeSync.js`)
+## Integración con GDE (`gdeSync.js`, parametrizada por usuario)
 
-Ya está construida y probada dos veces de punta a punta (login real +
-scraping + guardado en la base, sin duplicar en corridas repetidas). Diseño:
+Login real + scraping + guardado ya estaban probados de punta a punta contra
+SQLite single-user; la reescritura a Supabase multiusuario mantiene intacta
+toda la lógica de scraping (selectores ZK, reintentos de login, paginación —
+ver notas técnicas más abajo, no las toques) y solo cambia el destino de los
+datos y de dónde salen las credenciales:
 
-- `backend/gdeSync.js` hace login por Playwright en `cas.gde.gob.ar`, entra a
-  `https://eue.gde.gob.ar/expedientes-web/?idUS=buzon` y lee las grillas
-  "Buzón de Tareas" (individual) y "Buzón Grupal".
-- `backend/database.js` agregó a `expedientes` las columnas `buzon`
-  (`individual`|`grupal`|NULL), `codigo_tramite`, `motivo`,
-  `usuario_anterior`, `visto`, `actualizado_en`. Nueva tabla `sync_log`
-  (fecha, ok, mensaje) para auditar corridas.
-- Heurística para "tramitado/resuelto": si un expediente que veníamos viendo
-  en un buzón deja de aparecer en la lectura más reciente, se le pone
-  `buzon = NULL` y se registra una revisión "Ya no figura en ningún buzón —
-  probablemente se tramitó/derivó/resolvió". **No es 100% preciso** — no
-  encontramos (todavía) una vista de GDE que diga directamente el resultado
-  final; la pestaña "Consultas" del módulo EE (filtros "Tramitados por mí" /
-  "por mi repartición" / "por mi jurisdicción") parece ser el lugar correcto
-  para esto pero una prueba rápida con esos filtros no devolvió resultados —
-  si se retoma, investigar ahí antes de asumir que la heurística actual
-  alcanza.
-- Credenciales en `backend/.env` (`GDE_USER`, `GDE_PASS`, nunca committeado —
-  ver `.env.example`). El cron automático (`node-cron`, cada
+- `login(page, { gdeUsuario, gdePass })` recibe las credenciales como
+  parámetro (antes leía `GDE_USER`/`GDE_PASS` globales de `.env`).
+  `leerGrillaVisible`, `leerGrillaCompleta`, `scrapeBuzones` no cambiaron
+  (no dependen de usuario).
+- `aplicarSincronizacion(individual, grupal, usuarioId)`: por cada fila
+  scrapeada llama al RPC `sync_upsert_expediente` (definido en
+  `supabase/extensiones.sql`, resuelve el upsert contra el índice único
+  parcial correcto según sea individual o grupal) — mapea
+  `fila.descripcion` (así lo nombra `HEADER_MAP` para
+  "Descripción del Trámite") a la columna `caratula`. Con el resultado
+  (`es_nuevo`, `estado_anterior`, `buzon_anterior`) inserta en `revisiones`
+  (tabla directa vía `supabaseAdmin`) una fila "Nuevo en el buzón X" o
+  "Cambio de estado", igual criterio que la vieja `procesarFila()`. Al
+  terminar ambos buzones llama a `sync_marcar_fuera_de_buzon` con todos los
+  números vistos en la corrida — esa función ya inserta ella misma la
+  revisión de "fuera de buzón", no hace falta duplicarla acá.
+- `registrarLog(usuarioId, ok, mensaje)`: insert directo a `sync_log` vía
+  `supabaseAdmin`.
+- `runSync(usuarioId, credenciales)`: ya no es zero-argumento. Resto del
+  flujo (launch Playwright, login, scrapeBuzones, aplicarSincronizacion,
+  registrarLog en éxito/catch, `browser.close()` en `finally`) igual que
+  antes.
+- Credenciales de cada usuario: cargadas por esa persona vía
+  `POST /gde-credenciales`, guardadas cifradas en
+  `gde_credenciales.gde_pass_enc`. `backend/scripts/sync-test.js` sigue
+  disponible para probar un usuario puntual a mano, ahora pidiendo
+  `SYNC_TEST_USUARIO_ID` (uuid real de Supabase) + `GDE_USER`/`GDE_PASS` por
+  `.env` (ver `.env.example`). El cron automático (`node-cron`, cada
   `SYNC_INTERVAL_MINUTES`) sólo corre si `GDE_SYNC_ENABLED=true`; se dejó
-  apagado por defecto hasta hacer una corrida supervisada con
-  `npm run sync:test`.
+  apagado por defecto hasta hacer una corrida supervisada.
 
 ### Notas técnicas de GDE (para no tener que re-investigar)
 
@@ -110,12 +176,20 @@ pena buscar un endpoint JSON.
 ## Notificaciones
 
 Estrategia elegida: sólo dentro de la app, sin notificación de SO ni email.
-Implementado: `GET /notificaciones/no-vistos` (cuenta por buzón) y
-`POST /notificaciones/marcar-vistos`. Falta el consumo desde el frontend
-(badge en el Navbar) — coordinar con el agente de frontend.
+Ya no se implementan acá: el frontend consume directo la función SQL
+`no_vistos()` (cuenta por buzón, filtrada por RLS) para el badge del Navbar,
+y actualiza `expedientes.visto` directo contra Supabase (columna habilitada
+para `authenticated` vía `grant update (revisado, tramitado_por, visto)` en
+`supabase/schema.sql`). Este backend no expone rutas de notificaciones.
 
 ## Coordinación
 
-Coordiná el contrato de la API (shapes de respuesta, nombres de campos,
-buzón individual vs. grupal, marca de nuevo/visto) con el agente de frontend
-antes de asumir cómo se va a consumir.
+El contrato "vivo" entre backend y frontend ahora son
+`supabase/schema.sql` + `supabase/extensiones.sql` (tablas, RLS, vista
+`expedientes_resumen`, funciones `no_vistos()`/`sync_upsert_expediente()`/
+`sync_marcar_fuera_de_buzon()`) más los dos endpoints Express que quedan
+(`POST /sync/ejecutar`, `POST /gde-credenciales`, ambos con JWT de Supabase
+Auth en `Authorization: Bearer <token>`). No modifiques esos `.sql` — si algo
+del diseño no cierra al implementar contra él, avisá en vez de cambiarlo.
+Cualquier cambio a los endpoints Express sí hay que coordinarlo con el
+agente de frontend antes de asumir cómo se va a consumir.

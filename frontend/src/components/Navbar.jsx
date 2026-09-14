@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
-import { API_BASE } from "../api";
+import { useAuth } from "../AuthContext";
+import { supabase } from "../supabaseClient";
+import { fetchNoVistos } from "../api";
 
 function useNoVistos() {
   const [noVistos, setNoVistos] = useState({ individual: 0, grupal: 0, total: 0 });
@@ -9,8 +11,7 @@ function useNoVistos() {
     let cancelado = false;
 
     const consultar = () => {
-      fetch(`${API_BASE}/notificaciones/no-vistos`)
-        .then((res) => (res.ok ? res.json() : null))
+      fetchNoVistos()
         .then((data) => {
           if (data && !cancelado) setNoVistos(data);
         })
@@ -35,12 +36,14 @@ function useSyncEstado() {
     let cancelado = false;
 
     const consultar = () => {
-      fetch(`${API_BASE}/sync/estado`)
-        .then((res) => (res.ok ? res.json() : null))
-        .then((data) => {
-          if (!cancelado) setEstado(data);
-        })
-        .catch(() => {});
+      supabase
+        .from("sync_log")
+        .select("*")
+        .order("fecha", { ascending: false })
+        .limit(1)
+        .then(({ data, error }) => {
+          if (!cancelado && !error) setEstado(data?.[0] || null);
+        });
     };
 
     consultar();
@@ -85,6 +88,49 @@ function EstadoSync() {
   );
 }
 
+function MenuCuenta() {
+  const { user, nombreUsuario, signOut } = useAuth();
+  const [abierto, setAbierto] = useState(false);
+
+  if (!user) return null;
+
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setAbierto((v) => !v)}
+        className="flex items-center gap-1 text-sm text-gray-700 hover:text-blue-600"
+      >
+        {nombreUsuario || user.email}
+        <span aria-hidden="true">▾</span>
+      </button>
+      {abierto && (
+        <>
+          {/* Backdrop para cerrar el menú al hacer click afuera */}
+          <div className="fixed inset-0 z-40" onClick={() => setAbierto(false)} />
+          <div className="absolute right-0 z-50 mt-2 w-52 rounded-md border border-gray-200 bg-white py-1 shadow-lg">
+            <Link
+              to="/config"
+              onClick={() => setAbierto(false)}
+              className="block px-4 py-2 text-sm text-gray-700 hover:bg-gray-50"
+            >
+              Configuración de GDE
+            </Link>
+            <button
+              onClick={() => {
+                setAbierto(false);
+                signOut();
+              }}
+              className="block w-full px-4 py-2 text-left text-sm text-red-600 hover:bg-gray-50"
+            >
+              Cerrar sesión
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export default function Navbar() {
   const noVistos = useNoVistos();
 
@@ -105,7 +151,7 @@ export default function Navbar() {
           <EstadoSync />
 
           {/* Links */}
-          <div className="hidden md:flex space-x-6">
+          <div className="hidden md:flex items-center space-x-6">
             <Link
               to="/"
               className="text-gray-700 hover:text-blue-600 transition-colors"
@@ -129,6 +175,7 @@ export default function Navbar() {
             >
               Revisiones
             </Link>
+            <MenuCuenta />
           </div>
         </div>
       </div>

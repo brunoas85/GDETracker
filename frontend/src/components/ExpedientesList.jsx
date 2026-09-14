@@ -1,5 +1,13 @@
 import { useEffect, useState } from "react";
-import { API_BASE } from "../api";
+import {
+  fetchExpedientes,
+  marcarVistos,
+  ejecutarSyncAhora,
+  fetchUltimoSync,
+  toggleRevisado,
+  toggleRevisadoMasivo,
+  guardarTramitadoPor,
+} from "../api";
 import ExpedientesTable from "./ExpedientesTable";
 
 const TIMEOUT_SYNC_MS = 90000;
@@ -13,42 +21,34 @@ export default function ExpedientesList() {
   const [sincronizando, setSincronizando] = useState(false);
   const [mensajeSync, setMensajeSync] = useState(null);
 
-  const cargarExpedientes = () =>
-    fetch(`${API_BASE}/expedientes`)
-      .then((res) => {
-        if (!res.ok) throw new Error(`El servidor respondió ${res.status}`);
-        return res.json();
-      })
-      .then((data) => {
-        setExpedientes(data);
-        // Al ver la lista, dejan de contar como "no vistos" para el badge del Navbar.
-        fetch(`${API_BASE}/notificaciones/marcar-vistos`, { method: "POST" }).catch(() => {});
-      });
+  const cargarExpedientes = async () => {
+    const data = await fetchExpedientes();
+    setExpedientes(data);
+    // Al ver la lista, dejan de contar como "no vistos" para el badge del Navbar.
+    marcarVistos().catch(() => {});
+  };
 
   useEffect(() => {
     cargarExpedientes()
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const handleSincronizar = async () => {
     setSincronizando(true);
     setMensajeSync(null);
     try {
-      const estadoPrevio = await fetch(`${API_BASE}/sync/estado`).then((res) =>
-        res.ok ? res.json() : null
-      );
-      await fetch(`${API_BASE}/sync/ejecutar`, { method: "POST" });
+      const previo = await fetchUltimoSync().catch(() => null);
+      await ejecutarSyncAhora();
 
-      const idPrevio = estadoPrevio?.id ?? null;
+      const idPrevio = previo?.id ?? null;
       const limite = Date.now() + TIMEOUT_SYNC_MS;
       let terminado = false;
 
       while (Date.now() < limite && !terminado) {
         await new Promise((resolve) => setTimeout(resolve, INTERVALO_POLL_MS));
-        const actual = await fetch(`${API_BASE}/sync/estado`).then((res) =>
-          res.ok ? res.json() : null
-        );
+        const actual = await fetchUltimoSync().catch(() => null);
         if (actual && actual.id !== idPrevio) {
           terminado = true;
           if (actual.ok) {
@@ -63,8 +63,8 @@ export default function ExpedientesList() {
       if (!terminado) {
         setMensajeSync("Sigue sincronizando en segundo plano, puede tardar un poco más.");
       }
-    } catch {
-      setMensajeSync("No se pudo iniciar la sincronización.");
+    } catch (err) {
+      setMensajeSync(err.message || "No se pudo iniciar la sincronización.");
     } finally {
       setSincronizando(false);
     }
@@ -72,32 +72,24 @@ export default function ExpedientesList() {
 
   const handleToggleRevisado = (id, revisado) => {
     setExpedientes((prev) =>
-      prev.map((exp) => (exp.id === id ? { ...exp, revisado: revisado ? 1 : 0 } : exp))
+      prev.map((exp) => (exp.id === id ? { ...exp, revisado } : exp))
     );
-    fetch(`${API_BASE}/expedientes/${id}/revisado`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ revisado }),
-    }).catch(() => {
+    toggleRevisado(id, revisado).catch(() => {
       // si falla, revertimos el cambio optimista
       setExpedientes((prev) =>
-        prev.map((exp) => (exp.id === id ? { ...exp, revisado: revisado ? 0 : 1 } : exp))
+        prev.map((exp) => (exp.id === id ? { ...exp, revisado: !revisado } : exp))
       );
     });
   };
 
   const handleToggleRevisadoMasivo = (ids, revisado) => {
     setExpedientes((prev) =>
-      prev.map((exp) => (ids.includes(exp.id) ? { ...exp, revisado: revisado ? 1 : 0 } : exp))
+      prev.map((exp) => (ids.includes(exp.id) ? { ...exp, revisado } : exp))
     );
-    fetch(`${API_BASE}/expedientes/revisado-masivo`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ids, revisado }),
-    }).catch(() => {
+    toggleRevisadoMasivo(ids, revisado).catch(() => {
       // si falla, revertimos el cambio optimista
       setExpedientes((prev) =>
-        prev.map((exp) => (ids.includes(exp.id) ? { ...exp, revisado: revisado ? 0 : 1 } : exp))
+        prev.map((exp) => (ids.includes(exp.id) ? { ...exp, revisado: !revisado } : exp))
       );
     });
   };
@@ -106,11 +98,7 @@ export default function ExpedientesList() {
     setExpedientes((prev) =>
       prev.map((exp) => (exp.id === id ? { ...exp, tramitado_por } : exp))
     );
-    fetch(`${API_BASE}/expedientes/${id}/tramitado-por`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ tramitado_por }),
-    }).catch(() => {
+    guardarTramitadoPor(id, tramitado_por).catch(() => {
       setMensajeSync("No se pudo guardar quién lo tramitó, probá de nuevo.");
     });
   };
@@ -137,7 +125,7 @@ export default function ExpedientesList() {
       <>
         {botonSincronizar}
         <p className="rounded-md bg-red-50 px-4 py-3 text-red-700">
-          No se pudo conectar con el backend: {error}
+          No se pudo conectar con Supabase: {error}
         </p>
       </>
     );

@@ -1,7 +1,7 @@
 import { chromium } from "playwright";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { db } from "./database.js";
+import { supabaseAdmin } from "./supabaseAdmin.js";
 
 const DEBUG_DIR = path.join(process.cwd(), "debug");
 
@@ -33,11 +33,10 @@ const INTENTOS_LOGIN = 3;
 // producción: quedó logueado "El nombre de usuario es un campo obligatorio"
 // con los campos aparentemente completos). Por eso se reintenta desde cero
 // (nueva carga de página) en vez de fallar a la primera.
-async function login(page) {
-  const { GDE_USER, GDE_PASS } = process.env;
-  if (!GDE_USER || !GDE_PASS) {
+async function login(page, { gdeUsuario, gdePass }) {
+  if (!gdeUsuario || !gdePass) {
     throw new Error(
-      "Faltan GDE_USER / GDE_PASS. Cargalas en backend/.env (ver .env.example)."
+      "Faltan credenciales de GDE para este usuario (gdeUsuario/gdePass)."
     );
   }
 
@@ -48,8 +47,8 @@ async function login(page) {
 
     const campoUsuario = page.locator('input[placeholder="Usuario/Cuil/Cuit"]');
     const campoPassword = page.locator('input[placeholder="Contraseña"]');
-    await campoUsuario.fill(GDE_USER);
-    await campoPassword.fill(GDE_PASS);
+    await campoUsuario.fill(gdeUsuario);
+    await campoPassword.fill(gdePass);
     // ZK sincroniza el valor de los campos al servidor recién con el
     // blur/change; sin este paso "Acceder" a veces no reacciona.
     await page.keyboard.press("Tab");
@@ -182,119 +181,119 @@ async function scrapeBuzones(page) {
   return { individual, grupal };
 }
 
-function registrarLog(ok, mensaje) {
-  db.prepare("INSERT INTO sync_log (fecha, ok, mensaje) VALUES (?, ?, ?)").run(
-    new Date().toISOString(),
-    ok ? 1 : 0,
-    mensaje
-  );
+async function registrarLog(usuarioId, ok, mensaje) {
+  const { error } = await supabaseAdmin.from("sync_log").insert({
+    usuario_id: usuarioId,
+    ok,
+    mensaje,
+  });
+  if (error) {
+    // No relanzamos: un fallo al loguear no debería tapar el resultado real
+    // del sync. Lo dejamos en consola para diagnóstico desde Render.
+    console.error(`No se pudo registrar sync_log para ${usuarioId}:`, error.message);
+  }
 }
 
-// Compara lo que se acaba de leer de GDE contra lo que hay en la base y
-// aplica altas, cambios de estado y "salidas de buzón" (heurística para
-// tramitado/resuelto: si un expediente que veníamos viendo en un buzón deja
-// de aparecer, es que se movió/tramitó/resolvió en GDE).
-function aplicarSincronizacion(individual, grupal) {
-  const ahora = new Date().toISOString();
-  const numerosVistos = new Set();
+// Sube una fila scrapeada a Supabase vía sync_upsert_expediente (resuelve el
+// upsert contra el índice único parcial correcto, individual o grupal —
+// ver comentario en supabase/extensiones.sql). Con el resultado, replica el
+// criterio de la vieja procesarFila(): inserta una revisión si es alta
+// nueva o si cambió estado/buzón.
+async function procesarFila(fila, buzon, usuarioId, numerosVistos) {
+  numerosVistos.add(fila.numero);
 
-  const upsert = db.prepare(`
-    INSERT INTO expedientes
-      (numero, caratula, fecha, estado, buzon, codigo_tramite, motivo, usuario_anterior, visto, actualizado_en)
-    VALUES
-      (@numero, @descripcion, @fecha, @estado, @buzon, @codigoTramite, @motivo, @usuarioAnterior, 0, @actualizado_en)
-    ON CONFLICT(numero) DO UPDATE SET
-      caratula = excluded.caratula,
-      fecha = excluded.fecha,
-      estado = excluded.estado,
-      buzon = excluded.buzon,
-      codigo_tramite = excluded.codigo_tramite,
-      motivo = excluded.motivo,
-      usuario_anterior = excluded.usuario_anterior,
-      actualizado_en = excluded.actualizado_en
-  `);
-  const buscarPorNumero = db.prepare(
-    "SELECT * FROM expedientes WHERE numero = ?"
-  );
-  const insertarRevision = db.prepare(
-    "INSERT INTO revisiones (expediente_id, observacion, fecha) VALUES (?, ?, ?)"
-  );
-  const marcarFueraDeBuzon = db.prepare(
-    "UPDATE expedientes SET buzon = NULL, actualizado_en = ? WHERE numero = ?"
-  );
-
-  const procesarFila = (fila, buzon) => {
-    numerosVistos.add(fila.numero);
-    const existente = buscarPorNumero.get(fila.numero);
-
-    upsert.run({
-      numero: fila.numero,
-      descripcion: fila.descripcion ?? null,
-      fecha: fila.fecha ?? null,
-      estado: fila.estado ?? null,
-      buzon,
-      codigoTramite: fila.codigoTramite ?? null,
-      motivo: fila.motivo ?? null,
-      usuarioAnterior: fila.usuarioAnterior ?? null,
-      actualizado_en: ahora,
-    });
-
-    if (!existente) {
-      const nuevo = buscarPorNumero.get(fila.numero);
-      insertarRevision.run(
-        nuevo.id,
-        `Nuevo en el buzón ${buzon}. Estado: ${fila.estado ?? "sin estado"}.`,
-        ahora
-      );
-    } else if (existente.estado !== fila.estado || existente.buzon !== buzon) {
-      insertarRevision.run(
-        existente.id,
-        `Cambio de estado: "${existente.estado ?? "—"}" (buzón ${
-          existente.buzon ?? "—"
-        }) → "${fila.estado ?? "—"}" (buzón ${buzon}).`,
-        ahora
-      );
-    }
-  };
-
-  const transaccion = db.transaction(() => {
-    individual.forEach((fila) => procesarFila(fila, "individual"));
-    grupal.forEach((fila) => procesarFila(fila, "grupal"));
-
-    const enAlgunBuzon = db
-      .prepare("SELECT id, numero FROM expedientes WHERE buzon IS NOT NULL")
-      .all();
-
-    for (const exp of enAlgunBuzon) {
-      if (!numerosVistos.has(exp.numero)) {
-        marcarFueraDeBuzon.run(ahora, exp.numero);
-        insertarRevision.run(
-          exp.id,
-          "Ya no figura en ningún buzón de GDE: probablemente se tramitó, se pasó a otro usuario o se resolvió. Revisar en GDE para confirmar cómo.",
-          ahora
-        );
-      }
-    }
+  const { data, error } = await supabaseAdmin.rpc("sync_upsert_expediente", {
+    p_usuario_id: usuarioId,
+    p_buzon: buzon,
+    p_numero: fila.numero,
+    p_caratula: fila.descripcion ?? null,
+    p_fecha: fila.fecha ?? null,
+    p_estado: fila.estado ?? null,
+    p_codigo_tramite: fila.codigoTramite ?? null,
+    p_motivo: fila.motivo ?? null,
+    p_usuario_anterior: fila.usuarioAnterior ?? null,
   });
 
-  transaccion();
+  if (error) {
+    throw new Error(
+      `sync_upsert_expediente falló para expediente ${fila.numero}: ${error.message}`
+    );
+  }
+
+  const resultado = Array.isArray(data) ? data[0] : data;
+  const { expediente_id, es_nuevo, estado_anterior, buzon_anterior } = resultado;
+
+  let observacion = null;
+  if (es_nuevo) {
+    observacion = `Nuevo en el buzón ${buzon}. Estado: ${fila.estado ?? "sin estado"}.`;
+  } else if (estado_anterior !== fila.estado || buzon_anterior !== buzon) {
+    observacion =
+      `Cambio de estado: "${estado_anterior ?? "—"}" (buzón ${buzon_anterior ?? "—"}) ` +
+      `→ "${fila.estado ?? "—"}" (buzón ${buzon}).`;
+  }
+
+  if (observacion) {
+    const { error: errorRevision } = await supabaseAdmin
+      .from("revisiones")
+      .insert({ expediente_id, observacion });
+    if (errorRevision) {
+      throw new Error(
+        `No se pudo insertar revisión para expediente ${fila.numero}: ${errorRevision.message}`
+      );
+    }
+  }
 }
 
-export async function runSync() {
+// Compara lo que se acaba de leer de GDE contra lo que hay en Supabase y
+// aplica altas, cambios de estado y "salidas de buzón" (heurística para
+// tramitado/resuelto: si un expediente que veníamos viendo en un buzón deja
+// de aparecer, es que se movió/tramitó/resolvió en GDE). Secuencial (no
+// Promise.all) para no bombardear Supabase ni perder el orden de
+// numerosVistos.
+async function aplicarSincronizacion(individual, grupal, usuarioId) {
+  const numerosVistos = new Set();
+
+  for (const fila of individual) {
+    await procesarFila(fila, "individual", usuarioId, numerosVistos);
+  }
+  for (const fila of grupal) {
+    await procesarFila(fila, "grupal", usuarioId, numerosVistos);
+  }
+
+  // sync_marcar_fuera_de_buzon ya inserta ella misma la revisión de "fuera
+  // de buzón" para cada expediente que marca — no hace falta hacer nada más
+  // con lo que devuelve.
+  const { error } = await supabaseAdmin.rpc("sync_marcar_fuera_de_buzon", {
+    p_usuario_id: usuarioId,
+    p_numeros_vistos: Array.from(numerosVistos),
+  });
+  if (error) {
+    throw new Error(`sync_marcar_fuera_de_buzon falló: ${error.message}`);
+  }
+}
+
+// Corre la sincronización completa para un usuario puntual: login en GDE
+// con SUS credenciales, scraping de ambos buzones, y volcado a Supabase.
+// usuarioId: uuid de auth.users. credenciales: { gdeUsuario, gdePass }.
+export async function runSync(usuarioId, credenciales) {
+  if (!usuarioId) {
+    throw new Error("runSync requiere usuarioId.");
+  }
   const headless = process.env.GDE_SYNC_HEADLESS !== "false";
   const browser = await chromium.launch({ headless });
   try {
     const page = await browser.newPage();
-    await login(page);
+    await login(page, credenciales);
     const { individual, grupal } = await scrapeBuzones(page);
-    aplicarSincronizacion(individual, grupal);
-    registrarLog(
+    await aplicarSincronizacion(individual, grupal, usuarioId);
+    await registrarLog(
+      usuarioId,
       true,
       `individual=${individual.length} grupal=${grupal.length}`
     );
     return { individual: individual.length, grupal: grupal.length };
   } catch (err) {
-    registrarLog(false, err.message);
+    await registrarLog(usuarioId, false, err.message);
     throw err;
   } finally {
     await browser.close();

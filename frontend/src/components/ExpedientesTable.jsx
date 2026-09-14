@@ -115,7 +115,7 @@ export default function ExpedientesTable({
             <tr key={exp.id} className="hover:bg-gray-50">
               <td className="px-4 py-3 font-mono text-sm text-gray-900">
                 {exp.numero}
-                {exp.visto === 0 && (
+                {!exp.visto && (
                   <span className="ml-2 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700">
                     NUEVO
                   </span>

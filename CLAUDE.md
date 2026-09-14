@@ -2,105 +2,139 @@
 
 ## Qué es este proyecto
 
-App personal para hacer seguimiento de Expedientes Electrónicos (EE) del sistema
-GDE (Gestión Documental Electrónica) de la Mesa de Entradas de Lanín. Objetivos:
+App para hacer seguimiento de Expedientes Electrónicos (EE) del sistema GDE
+(Gestión Documental Electrónica) de la Mesa de Entradas de Lanín, usada por
+varias personas del equipo (multiusuario, alta por invitación). Objetivos:
 
-1. Mostrar cuántos expedientes hay en el **buzón individual** del usuario y en el
-   **buzón grupal** de la mesa de entradas.
+1. Mostrar cuántos expedientes hay en el **buzón individual** de cada usuario
+   y en el **buzón grupal** compartido de la mesa de entradas.
 2. Registrar, por expediente, si se **tramitó** o no, si se **resolvió** o no, y
    **cómo** se resolvió (tabla `revisiones`).
 3. Avisar **dentro de la app** (badge/alerta en el Navbar) cuando aparece un EE
    nuevo en cualquiera de los dos buzones. Decisión tomada: sin notificaciones
    nativas del SO ni email, sólo in-app vía polling.
 
-## Arquitectura
+Arrancó como prototipo single-user (SQLite, un solo usuario de GDE, sin
+login). El 2026-09-14 se migró a una arquitectura multiusuario sobre
+Supabase — ver abajo.
 
-- `frontend/`: React 19 + React Router 7 + Tailwind CSS (Create React App /
-  react-scripts). Dev server en `http://localhost:3000`.
-- `backend/`: Node.js (ESM) + Express + better-sqlite3. Sirve en
-  `http://localhost:4004`. Base de datos: `backend/expedientes.db` (SQLite).
-- Sincronización con GDE: **implementada y probada** (`backend/gdeSync.js`,
-  Playwright). Login + lectura del buzón individual y grupal del módulo
-  Expediente Electrónico, con paginación. Corre manualmente con
-  `npm run sync:test`; el cron automático (cada `SYNC_INTERVAL_MINUTES`,
-  default 15) está apagado por defecto (`GDE_SYNC_ENABLED=false` en
-  `backend/.env`) hasta activarlo a propósito. Ver
-  `.claude/agents/backend.md` para las notas técnicas de GDE (todo es ZK
-  Framework, sin API REST — selectores estables que hay que usar, paginación,
-  etc.) y para la heurística de "tramitado/resuelto" (aproximada, no viene de
-  una fuente 100% confiable en GDE todavía).
+## Arquitectura (multiusuario, Supabase)
 
-## Estado actual (esqueleto, no producción)
+- **`frontend/`**: React 19 + React Router 7 + Tailwind CSS (Create React App
+  / react-scripts). Dev server en `http://localhost:3000` (o el puerto que
+  esté libre — `PORT=3001 npm start` si 3000 ya está tomado por otro
+  proyecto). Habla **directo con Supabase** (`@supabase/supabase-js`, sesión
+  del usuario vía Supabase Auth) para todo lo que es datos: expedientes,
+  revisiones, observaciones. La autorización la resuelve RLS en Postgres, no
+  el frontend. Login solo por invitación (sin pantalla de registro): el
+  usuario se crea desde el dashboard de Supabase (Authentication → Users).
+  `frontend/src/AuthContext.jsx` maneja la sesión; `frontend/src/api.js`
+  centraliza todas las queries a Supabase.
+- **`backend/`**: Node.js (ESM) + Express. Dejó de ser una API CRUD — ahora
+  es **solo el worker de sincronización con GDE**: hace login en GDE
+  (Playwright, `backend/gdeSync.js`) con las credenciales de CADA usuario
+  (cifradas en Supabase, nunca en texto plano ni expuestas al cliente),
+  scrapea su buzón individual + el grupal compartido, y escribe los
+  resultados en Supabase con la `service_role` key (bypassea RLS). Expone
+  solo dos rutas HTTP autenticadas por JWT de Supabase: `POST
+  /sync/ejecutar` (sync on-demand del usuario dueño del token) y `POST
+  /gde-credenciales` (cargar/actualizar las credenciales de GDE propias — es
+  la única vía posible, porque `gde_credenciales` es deny-by-default para
+  cualquiera que no sea `service_role`). Un cron interno
+  (`GDE_SYNC_ENABLED`/`SYNC_INTERVAL_MINUTES` en `backend/.env`, apagado por
+  defecto) recorre secuencialmente todos los usuarios con credenciales
+  activas. Pensado para desplegarse en Render (todavía no desplegado).
+  `backend/database.js` (better-sqlite3) quedó sin uso, no forma parte del
+  flujo actual.
+- **Supabase** (Postgres + Auth + RLS): esquema en `supabase/schema.sql`
+  (tablas `perfiles`, `gde_credenciales`, `expedientes`, `revisiones`,
+  `observaciones`, `sync_log`, políticas RLS) y `supabase/extensiones.sql`
+  (vista `expedientes_resumen`, funciones `no_vistos()`,
+  `sync_upsert_expediente()`, `sync_marcar_fuera_de_buzon()`, y la FK
+  `observaciones.usuario_id → perfiles.id` que hace falta para que
+  PostgREST pueda embeder el nombre del autor). Correr **schema.sql primero,
+  extensiones.sql después**, completos, en el SQL Editor de Supabase — ya se
+  corrieron ambos en el proyecto real ("GDE Tracker") y se verificó el flujo
+  end-to-end (`npm run sync:test` sincronizó datos reales de GDE contra la
+  base). `expedientes.usuario_id = NULL` es la fila del buzón grupal
+  compartido; no-NULL es la fila individual privada de ese usuario.
+- Sincronización con GDE: la lógica de scraping en sí (login, selectores ZK
+  Framework, paginación) sigue siendo la misma que en el prototipo
+  single-user, ahora parametrizada por usuario. Ver `.claude/agents/backend.md`
+  para las notas técnicas de GDE (todo es ZK Framework, sin API REST —
+  selectores estables que hay que usar, paginación, etc.) y para la
+  heurística de "tramitado/resuelto" (aproximada, no viene de una fuente
+  100% confiable en GDE todavía).
 
-- Backend: CRUD básico para `expedientes` y `revisiones` en `backend/server.js`,
-  única conexión a la base vía `better-sqlite3` (el wrapper duplicado
-  `backend/db.js` con `sqlite`/`sqlite3` fue eliminado, junto con esas
-  dependencias no usadas en `package.json`).
-- Frontend: rutas armadas en `App.js` (ya sin el `<Routes>` duplicado que
-  tenía antes). Tailwind CSS estaba instalado pero nunca quedó conectado al
-  build (sin `tailwind.config.js` ni directivas `@tailwind`, así que todas
-  las clases de `Navbar.jsx` no hacían nada) — ya está arreglado: se bajó
-  `tailwindcss` a v3 (react-scripts sin ejectar sólo soporta el plugin
-  PostCSS de esa versión), se agregó `tailwind.config.js` y las directivas en
-  `src/index.css`. `Home.jsx`, `ExpedientesPage.jsx` y `RevisionesPage.jsx`
-  ya no son stubs: consumen `ExpedientesList.jsx`/`RevisionesList.jsx`
-  (`ExpedientesList.tsx`, vacío, se eliminó a favor de `.jsx` para
-  consistencia — no hay `tsconfig.json` en el proyecto) que hacen fetch a
-  `GET /expedientes` y `GET /revisiones` vía `src/api.js`
-  (`REACT_APP_API_URL`, default `http://localhost:4004`), con estados de
-  carga/error/vacío.
-- Backend: se agregó `app.use(cors())` en `server.js` para que el frontend
-  (puerto 3000) pueda consumir la API (puerto 4004) sin bloqueos de CORS.
-  Sincronización con GDE ya implementada y probada (ver arriba); expone
-  `GET /notificaciones/no-vistos`, `POST /notificaciones/marcar-vistos`,
-  `GET /sync/estado`, `POST /sync/ejecutar`.
-- Badge de notificaciones consumido en el Navbar (polling cada 30s a
-  `/notificaciones/no-vistos`); se limpia al visitar `/expedientes`. También
-  hay un indicador de salud del sync ("Sync GDE · hace N min", en rojo si el
-  último intento falló o pasaron más de 25 min) que consume `GET /sync/estado`
-  — se agregó después de un incidente real: un login intermitente falló y
-  dejó ~1h27 sin sincronizar sin que nada lo mostrara. `gdeSync.js` ahora
-  reintenta el login hasta 3 veces antes de darse por vencido.
+## Estado actual (multiusuario sobre Supabase, no producción)
+
+Funcionalidad (sin cambios de comportamiento respecto al prototipo
+single-user, solo cambió de dónde vienen/adónde van los datos):
+
 - `/expedientes` separa el buzón individual, el grupal y "Tramitado" (antes
   "Fuera de buzón") en pestañas (`ExpedientesList.jsx` + `ExpedientesTable.jsx`),
   muestra el remitente (`usuario_anterior`) y la fecha en formato DD/MM/AAAA
-  HH:mm (reordenando el texto que ya manda GDE, sin conversión de huso
-  horario). Botón "Sincronizar ahora" (dispara `POST /sync/ejecutar` y
-  hace polling a `/sync/estado`).
+  HH:mm. Botón "Sincronizar ahora" (dispara `POST /sync/ejecutar` contra el
+  backend, y hace polling a la tabla `sync_log` en Supabase esperando el
+  resultado).
 - "Revisado": checkbox manual por fila + checkbox "tildar todos" en el header
-  de esa columna (aplica a la pestaña visible), independiente del `visto`
-  automático. Persiste en `POST /expedientes/:id/revisado` y
-  `POST /expedientes/revisado-masivo`.
-- "Observaciones": historial de notas por expediente (tabla `observaciones`,
-  no un campo suelto) con usuario, fecha/hora, y edición/borrado. Se abre en
-  un modal desde la tabla. El "usuario" se identifica con un nombre que cada
-  quien carga una vez y queda guardado en `localStorage` del navegador (no
-  hay login real en la app). Endpoints: `GET/POST /expedientes/:id/observaciones`,
-  `PUT/DELETE /observaciones/:id`. `GET /expedientes` trae además
-  `observaciones_cantidad` y la última (`ultima_observacion_texto`/`_usuario`)
-  para poder mostrar un adelanto en la fila sin abrir el modal.
-- "Tramitado por": campo manual (no lo llena la sincronización, GDE no lo
-  expone de forma confiable) que sólo aparece en la pestaña "Tramitado".
-  `POST /expedientes/:id/tramitado-por`.
-- "Revisiones" (el registro automático de la sincronización) ahora muestra el
-  número y carátula real del expediente en vez del ID interno, más nuevo
-  primero, con una explicación en la página de que es un log de sistema y no
-  las notas manuales del usuario.
+  de esa columna, independiente del `visto` automático. Update directo a
+  `expedientes` en Supabase (columna con grant explícito para `authenticated`).
+- "Observaciones": historial de notas por expediente (tabla `observaciones`)
+  con autor, fecha/hora, y edición/borrado — colaborativo (cualquiera con
+  acceso a la fila puede editar/borrar cualquier nota, no solo las propias,
+  a propósito). El autor ahora sale de la sesión real (Supabase Auth +
+  `perfiles.nombre`), ya no es un nombre libre en `localStorage`.
+- "Tramitado por": campo manual (GDE no lo expone de forma confiable), solo
+  en la pestaña "Tramitado".
+- "Revisiones" (el registro automático de la sincronización) muestra número
+  y carátula real del expediente, más nuevo primero.
+- Badge de notificaciones en el Navbar (rpc `no_vistos()`, polling 30s) y el
+  indicador de salud del sync ("Sync GDE · hace N min", rojo si falló o
+  pasaron >25 min, leído directo de `sync_log`) — se agregó originalmente
+  después de un incidente real donde un login intermitente falló y dejó
+  ~1h27 sin sincronizar sin que nada lo mostrara. `gdeSync.js` reintenta el
+  login hasta 3 veces antes de darse por vencido.
+- `/config`: cada usuario carga/actualiza sus propias credenciales de GDE
+  (`POST /gde-credenciales`, cifradas server-side).
+
+Estado de la migración a Supabase (2026-09-14):
+
+- Proyecto Supabase real ("GDE Tracker") con `schema.sql` +
+  `extensiones.sql` ya corridos. Verificado end-to-end con
+  `npm run sync:test`: sincronizó datos reales de GDE (buzón individual +
+  grupal) contra la base.
+- Un solo usuario invitado hasta ahora (el dueño del proyecto). Falta
+  invitar al resto del equipo desde el dashboard de Supabase cuando se
+  quiera sumar gente.
+- `GDE_SYNC_ENABLED=false` en `backend/.env` — el cron multiusuario está
+  apagado a propósito hasta confirmar que el flujo manual (`/config` +
+  "Sincronizar ahora") funciona bien para más de un usuario.
+- Backend todavía no desplegado en Render (corre solo local por ahora).
+- Bug encontrado y corregido durante la verificación: PostgREST no puede
+  embeder `perfiles` en una query a `observaciones` sin una foreign key
+  directa entre esas dos tablas (antes solo existía `observaciones.usuario_id
+  → auth.users`, no `→ perfiles`) — se agregó esa FK en `extensiones.sql`.
 - Nota de entorno: si `better-sqlite3` tira `ERR_DLOPEN_FAILED` por
   `NODE_MODULE_VERSION`, correr `npm rebuild better-sqlite3` en `backend/`
-  (el binario nativo quedó compilado para otra versión de Node).
+  (ya no se usa en el flujo actual, pero el paquete sigue en
+  `package.json`).
 
 ## Convenciones
 
 - Dominio en español: expediente, carátula, buzón, EE (Expediente
   Electrónico), tramitar, resolver.
 - Backend en ES modules (`"type": "module"` en `package.json`).
-- SQLite como única base de datos, sin ORM.
+- Supabase (Postgres) como única base de datos, sin ORM — SQL plano en
+  `supabase/*.sql` y queries de `supabase-js` en el frontend.
 
 ## Comandos
 
-- Frontend: `cd frontend && npm start` (puerto 3000)
+- Frontend: `cd frontend && npm start` (puerto 3000; usar
+  `PORT=3001 npm start` si 3000 ya está tomado por otro proyecto local)
 - Backend: `cd backend && npm start` (puerto 4004)
+- Test de sync end-to-end: `cd backend && npm run sync:test` (necesita
+  `SYNC_TEST_USUARIO_ID` + `GDE_USER`/`GDE_PASS` en `backend/.env`)
 
 ## Agentes de este proyecto
 

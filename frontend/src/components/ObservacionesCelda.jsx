@@ -1,6 +1,11 @@
 import { useEffect, useState } from "react";
-import { API_BASE } from "../api";
-import { guardarUsuario, obtenerUsuarioGuardado } from "../usuario";
+import { useAuth } from "../AuthContext";
+import {
+  fetchObservaciones,
+  crearObservacion,
+  editarObservacion,
+  borrarObservacion,
+} from "../api";
 
 function formatearFechaHora(iso) {
   if (!iso) return "";
@@ -92,6 +97,7 @@ export default function ObservacionesCelda({
   cantidadInicial = 0,
   previewInicial = null,
 }) {
+  const { user, nombreUsuario } = useAuth();
   const [abierto, setAbierto] = useState(false);
   // null = todavía no se cargó la lista real (mostramos el resumen que ya
   // vino con el expediente); una vez se abre el modal, pasa a ser la fuente
@@ -99,50 +105,40 @@ export default function ObservacionesCelda({
   const [observaciones, setObservaciones] = useState(null);
   const [cargando, setCargando] = useState(false);
   const [nuevoTexto, setNuevoTexto] = useState("");
-  const [usuario, setUsuario] = useState(obtenerUsuarioGuardado());
+  const [guardando, setGuardando] = useState(false);
+  const [error, setError] = useState(null);
 
   useEffect(() => {
     if (!abierto) return;
     setCargando(true);
-    fetch(`${API_BASE}/expedientes/${expedienteId}/observaciones`)
-      .then((res) => (res.ok ? res.json() : []))
+    fetchObservaciones(expedienteId)
       .then(setObservaciones)
+      .catch(() => setObservaciones([]))
       .finally(() => setCargando(false));
   }, [abierto, expedienteId]);
 
   const agregar = () => {
-    if (!nuevoTexto.trim()) return;
-    guardarUsuario(usuario);
-    fetch(`${API_BASE}/expedientes/${expedienteId}/observaciones`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ texto: nuevoTexto.trim(), usuario }),
-    })
-      .then((res) => res.json())
+    if (!nuevoTexto.trim() || !user) return;
+    setGuardando(true);
+    setError(null);
+    crearObservacion(expedienteId, nuevoTexto.trim(), user.id)
       .then((nueva) => {
-        setObservaciones((prev) => [nueva, ...prev]);
+        setObservaciones((prev) => [nueva, ...(prev || [])]);
         setNuevoTexto("");
-      });
+      })
+      .catch((err) => setError(err.message))
+      .finally(() => setGuardando(false));
   };
 
-  const editar = (id, texto) => {
-    guardarUsuario(usuario);
-    return fetch(`${API_BASE}/observaciones/${id}`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ texto, usuario }),
-    })
-      .then((res) => res.json())
-      .then((actualizada) => {
-        setObservaciones((prev) => prev.map((o) => (o.id === id ? { ...o, ...actualizada } : o)));
-      });
-  };
+  const editar = (id, texto) =>
+    editarObservacion(id, texto).then((actualizada) => {
+      setObservaciones((prev) => prev.map((o) => (o.id === id ? actualizada : o)));
+    });
 
-  const borrar = (id) => {
-    fetch(`${API_BASE}/observaciones/${id}`, { method: "DELETE" }).then(() => {
+  const borrar = (id) =>
+    borrarObservacion(id).then(() => {
       setObservaciones((prev) => prev.filter((o) => o.id !== id));
     });
-  };
 
   // Antes de abrir el modal mostramos el resumen que ya vino con el
   // expediente; una vez cargada la lista real, usamos esa (así un
@@ -191,13 +187,15 @@ export default function ObservacionesCelda({
             )}
 
             <div className="border-t border-gray-100 pt-3">
-              <input
-                type="text"
-                value={usuario}
-                onChange={(e) => setUsuario(e.target.value)}
-                placeholder="Tu nombre"
-                className="mb-2 w-full rounded border border-gray-300 px-2 py-1.5 text-sm focus:border-blue-400 focus:outline-none"
-              />
+              <p className="mb-2 text-xs text-gray-500">
+                Vas a publicar como{" "}
+                <span className="font-medium text-gray-700">
+                  {nombreUsuario || user?.email || "vos"}
+                </span>
+              </p>
+              {error && (
+                <p className="mb-2 rounded bg-red-50 px-2 py-1 text-xs text-red-700">{error}</p>
+              )}
               <textarea
                 value={nuevoTexto}
                 onChange={(e) => setNuevoTexto(e.target.value)}
@@ -207,9 +205,10 @@ export default function ObservacionesCelda({
               />
               <button
                 onClick={agregar}
-                className="mt-2 rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700"
+                disabled={guardando}
+                className="mt-2 rounded bg-blue-600 px-3 py-1.5 text-sm font-medium text-white transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                Agregar
+                {guardando ? "Guardando…" : "Agregar"}
               </button>
             </div>
           </div>

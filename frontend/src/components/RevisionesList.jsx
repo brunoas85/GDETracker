@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { API_BASE } from "../api";
+import { fetchRevisiones } from "../api";
 
 function formatearFechaHora(iso) {
   if (!iso) return "";
@@ -16,11 +16,7 @@ export default function RevisionesList() {
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    fetch(`${API_BASE}/revisiones`)
-      .then((res) => {
-        if (!res.ok) throw new Error(`El servidor respondió ${res.status}`);
-        return res.json();
-      })
+    fetchRevisiones()
       .then(setRevisiones)
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
@@ -33,7 +29,7 @@ export default function RevisionesList() {
   if (error) {
     return (
       <p className="rounded-md bg-red-50 px-4 py-3 text-red-700">
-        No se pudo conectar con el backend: {error}
+        No se pudo conectar con Supabase: {error}
       </p>
     );
   }
