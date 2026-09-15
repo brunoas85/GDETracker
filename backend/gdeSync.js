@@ -272,6 +272,24 @@ async function aplicarSincronizacion(individual, grupal, usuarioId) {
   }
 }
 
+const LOGOUT_URL = "https://cas.gde.gob.ar/acceso/logout";
+
+// Best-effort: intenta cerrar la sesión en GDE al terminar (éxito o error)
+// para no dejar un ticket de CAS colgado del lado del servidor que bloquee
+// el próximo login con "Usted ya ha ingresado a la aplicación" (visto en
+// producción: incluso corridas exitosas dejaban una sesión viva que hacía
+// fallar el intento siguiente, propio o de otro usuario, durante bastante
+// rato). URL no confirmada contra un botón "Salir" real (no se encontró uno
+// visible en el Escritorio Único) — sigue la convención estándar de CAS
+// (mismo host/path base que LOGIN_URL). Nunca debe romper el sync si falla.
+async function cerrarSesion(page) {
+  try {
+    await page.goto(LOGOUT_URL, { waitUntil: "domcontentloaded", timeout: 10000 });
+  } catch {
+    // best-effort: si la URL no es la correcta o falla, no hacemos nada más.
+  }
+}
+
 // Corre la sincronización completa para un usuario puntual: login en GDE
 // con SUS credenciales, scraping de ambos buzones, y volcado a Supabase.
 // usuarioId: uuid de auth.users. credenciales: { gdeUsuario, gdePass }.
@@ -281,8 +299,9 @@ export async function runSync(usuarioId, credenciales) {
   }
   const headless = process.env.GDE_SYNC_HEADLESS !== "false";
   const browser = await chromium.launch({ headless });
+  let page;
   try {
-    const page = await browser.newPage();
+    page = await browser.newPage();
     await login(page, credenciales);
     const { individual, grupal } = await scrapeBuzones(page);
     await aplicarSincronizacion(individual, grupal, usuarioId);
@@ -296,6 +315,9 @@ export async function runSync(usuarioId, credenciales) {
     await registrarLog(usuarioId, false, err.message);
     throw err;
   } finally {
+    if (page) {
+      await cerrarSesion(page);
+    }
     await browser.close();
   }
 }
