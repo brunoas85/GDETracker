@@ -11,7 +11,7 @@ import {
 import { runSync } from "./gdeSync.js";
 
 const app = express();
-const port = 4004;
+const port = process.env.PORT || 4004;
 
 // Middlewares
 app.use(cors());
